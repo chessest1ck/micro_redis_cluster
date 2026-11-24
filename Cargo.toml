@@ -1,0 +1,3 @@
+[workspace]
+members = ["micro-redis", "cluster"]
+resolver = "2"
