@@ -152,8 +152,12 @@ async fn forward(ring: &Ring, nodes: &mut HashMap<String, Client>, key: &[u8], a
             // TODO(migration): epoch check / refusal handling goes here
             Ok(reply) => return reply,
             Err(e) => {
+                // Don't resend: the node may already have applied the command,
+                // and replaying a non-idempotent write (RPUSH/LPUSH) would
+                // duplicate it. Only connect failures are retried.
                 nodes.remove(addr);
                 last_err = Some(e);
+                break;
             }
         }
     }
