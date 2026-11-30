@@ -25,6 +25,11 @@ pub async fn call(addr: &str, args: &[&str]) -> io::Result<Frame> {
     client.command(args.iter().map(|a| Bytes::copy_from_slice(a.as_bytes()))).await
 }
 
+/// Send a command with arbitrary byte arguments on an existing client.
+pub async fn call_bytes(client: &mut Client, args: Vec<Bytes>) -> io::Result<Frame> {
+    client.command(args).await
+}
+
 /// Human-readable rendering of a reply.
 pub fn frame_to_string(f: &Frame) -> String {
     match f {
