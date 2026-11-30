@@ -174,6 +174,6 @@ async fn coordinator_status_and_addnode() {
         assert!(status.contains(&format!("{n}  keys={count}")), "{status}");
     }
     assert_eq!(total, 100);
-    assert!(is_error(&cmd(&mut co, &["CLUSTER.ADDNODE", "127.0.0.1:9999"]).await, "ERR live membership"));
-    assert!(is_error(&cmd(&mut co, &["CLUSTER.REMOVENODE", &cl.nodes[0]]).await, "ERR live membership"));
+    assert!(is_error(&cmd(&mut co, &["CLUSTER.ADDNODE", &cl.nodes[0]]).await, "ERR node"));
+    assert!(is_error(&cmd(&mut co, &["CLUSTER.REMOVENODE", "127.0.0.1:9999"]).await, "ERR node"));
 }
