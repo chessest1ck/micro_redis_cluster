@@ -12,7 +12,36 @@ use crate::ring::Ring;
 use crate::wire::{args_of, call};
 
 pub async fn run(listener: TcpListener, ring: Ring) -> io::Result<()> {
-    let ring = Arc::new(Mutex::new(ring));
+    let change_lock = Arc::new(tokio::sync::Mutex::new(()));
+    // Held until every initial node has been configured; membership changes
+    // (Task 3) take the same lock, so they queue behind start-up.
+    let guard = change_lock.clone().lock_owned().await;
+    let initial = ring.clone();
+    tokio::spawn(async move {
+        for addr in &initial.nodes {
+            let mut args = vec!["NODE.SETRING".to_string(), addr.clone()];
+            args.extend(initial.to_args());
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            loop {
+                if let Ok(Frame::Simple(s)) = call(addr, &args).await {
+                    if s == "OK" {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        drop(guard);
+    });
+    run_shared(listener, Arc::new(Mutex::new(ring)), change_lock).await
+}
+
+/// Serve `CLUSTER.*` commands over a shared ring. Does not configure nodes.
+pub async fn run_shared(
+    listener: TcpListener,
+    ring: Arc<Mutex<Ring>>,
+    _change_lock: Arc<tokio::sync::Mutex<()>>,
+) -> io::Result<()> {
     loop {
         let (socket, _) = match listener.accept().await {
             Ok(accepted) => accepted,
