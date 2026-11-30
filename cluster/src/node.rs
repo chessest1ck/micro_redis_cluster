@@ -9,7 +9,9 @@ use std::time::Duration;
 use bytes::Bytes;
 use micro_redis::cmd::Command;
 use micro_redis::connection::Connection;
+use micro_redis::db::Value;
 use micro_redis::{Db, Frame};
+use std::collections::VecDeque;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
@@ -294,6 +296,37 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
             }
             Frame::error(format!("ERR commit for epoch {epoch} without matching prepare"))
         }
+        "node.dump" if args.len() == 1 => {
+            let moving: Vec<(Bytes, Value)> = {
+                let st = node.lock();
+                let Some(pending) = &st.pending else {
+                    return Frame::error("ERR dump without pending change");
+                };
+                let me = &st.me;
+                let ring = &st.ring;
+                let pending = Some(pending.clone());
+                node.db.with_data(|m| {
+                    m.iter()
+                        .filter(|(k, _)| owns(ring, me, k) && !owns(&pending, me, k))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                })
+            };
+            Frame::Array(
+                moving
+                    .into_iter()
+                    .map(|(k, v)| match v {
+                        Value::Str(s) => Frame::Array(vec![Frame::Bulk(k), Frame::bulk("s"), Frame::Bulk(s)]),
+                        Value::List(items) => {
+                            let mut e = vec![Frame::Bulk(k), Frame::bulk("l")];
+                            e.extend(items.into_iter().map(Frame::Bulk));
+                            Frame::Array(e)
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        "node.import" if args.len() >= 2 => import(node, args),
         "node.state" if args.len() == 1 => {
             let st = node.lock();
             Frame::Array(vec![
@@ -302,11 +335,58 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
                 Frame::bulk(st.pending.as_ref().map_or(0, |p| p.epoch).to_string()),
             ])
         }
-        "node.dbsize" | "node.commit" | "node.state" => {
+        "node.dbsize" | "node.commit" | "node.state" | "node.dump" | "node.import" => {
             Frame::error(format!("ERR wrong number of arguments for '{name}' command"))
         }
         _ => Frame::error(format!("ERR unknown command '{name}'")),
     }
+}
+
+/// `NODE.IMPORT <epoch> <entries…>`; see docs/MIGRATION.md §4.
+fn import(node: &Node, args: &[Bytes]) -> Frame {
+    let bad = || Frame::error("ERR bad import framing");
+    let Some(epoch) = String::from_utf8_lossy(&args[1]).parse::<u64>().ok() else {
+        return Frame::error("ERR bad epoch");
+    };
+    let mut entries: Vec<(Bytes, Value)> = Vec::new();
+    let mut i = 2;
+    while i < args.len() {
+        let Some(tag) = args.get(i + 1) else { return bad() };
+        match tag.as_ref() {
+            b"s" => {
+                let Some(v) = args.get(i + 2) else { return bad() };
+                entries.push((args[i].clone(), Value::Str(v.clone())));
+                i += 3;
+            }
+            b"l" => {
+                let Some(n) = args.get(i + 2).and_then(|n| String::from_utf8_lossy(n).parse::<usize>().ok()) else {
+                    return bad();
+                };
+                let start = i + 3;
+                let Some(end) = start.checked_add(n).filter(|e| *e <= args.len()) else {
+                    return bad();
+                };
+                let list: VecDeque<Bytes> = args[start..end].iter().cloned().collect();
+                entries.push((args[i].clone(), Value::List(list)));
+                i = end;
+            }
+            _ => return bad(),
+        }
+    }
+    let st = node.lock();
+    if st.pending.as_ref().map(|p| p.epoch) != Some(epoch) {
+        return Frame::error(format!("ERR import for epoch {epoch} without matching prepare"));
+    }
+    if !entries.iter().all(|(k, _)| owns(&st.pending, &st.me, k)) {
+        return Frame::error("ERR import of key not owned under pending ring");
+    }
+    let count = entries.len() as i64;
+    node.db.with_data(|m| {
+        for (k, v) in entries {
+            m.insert(k, v);
+        }
+    });
+    Frame::Integer(count)
 }
 
 #[cfg(test)]
