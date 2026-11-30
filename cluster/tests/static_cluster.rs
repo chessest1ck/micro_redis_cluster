@@ -35,6 +35,21 @@ async fn start() -> Cluster {
         tokio::spawn(router::run(l, coordinator.clone(), Duration::from_millis(100)));
         routers.push(a);
     }
+    // Wait until the coordinator has configured every node (ring epoch 1).
+    for n in &nodes {
+        let mut c = connect_retry(n).await;
+        let mut ok = false;
+        for _ in 0..100 {
+            if let Frame::Array(items) = cmd(&mut c, &["NODE.STATE"]).await {
+                if items.get(1) == Some(&Frame::bulk("1")) {
+                    ok = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ok, "node {n} never got ring epoch 1");
+    }
     // Routers fetch the ring on start; wait until they answer.
     for r in &routers {
         let mut c = connect_retry(r).await;
@@ -87,13 +102,15 @@ async fn each_key_lives_only_on_its_owner() {
     }
     for i in 0..200 {
         let key = format!("k{i}");
-        let mut holders = Vec::new();
+        let owner = cl.ring.owner(key.as_bytes()).unwrap();
         for (idx, c) in direct.iter_mut().enumerate() {
-            if cmd(c, &["GET", &key]).await != Frame::Null {
-                holders.push(cl.nodes[idx].clone());
+            let reply = cmd(c, &["GET", &key]).await;
+            if cl.nodes[idx] == owner {
+                assert_eq!(reply, Frame::bulk("x"));
+            } else {
+                assert_eq!(reply, Frame::error("MOVED 1"));
             }
         }
-        assert_eq!(holders, vec![cl.ring.owner(key.as_bytes()).unwrap().to_string()]);
     }
 }
 
