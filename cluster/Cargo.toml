@@ -10,6 +10,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+hdrhistogram = "7"
 
 [dev-dependencies]
 redis = { version = "0.27", features = ["tokio-comp"] }
