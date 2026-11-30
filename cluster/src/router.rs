@@ -16,8 +16,18 @@ use crate::wire::{args_of, call};
 
 type SharedRing = Arc<RwLock<Arc<Ring>>>;
 
+/// How long a single `CLUSTER.RING` fetch may take before it's abandoned and retried.
+///
+/// Without a limit, a router that connects to the wrong listener hangs forever. This really happens
+/// on macOS: the AirPlay Receiver listens on `*:7000`, so a router that starts before the coordinator
+/// has bound `127.0.0.1:7000` connects to AirPlay, which accepts and never replies.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(1);
+
 async fn fetch_ring(coordinator: &str) -> Result<Ring, String> {
-    match call(coordinator, &["CLUSTER.RING"]).await {
+    let reply = tokio::time::timeout(FETCH_TIMEOUT, call(coordinator, &["CLUSTER.RING"]))
+        .await
+        .map_err(|_| format!("no reply from {coordinator} within {FETCH_TIMEOUT:?}"))?;
+    match reply {
         Ok(Frame::Array(items)) => {
             let args: Vec<Bytes> = items
                 .into_iter()
