@@ -14,6 +14,7 @@ start() {
 
 for port in 7001 7002 7003; do
   start "node-$port" "$BIN/node" --port "$port"
+  echo $! >"run/node-$port.pid"
 done
 start coordinator "$BIN/coordinator" --port 7000 \
   --node 127.0.0.1:7001 --node 127.0.0.1:7002 --node 127.0.0.1:7003

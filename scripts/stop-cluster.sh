@@ -8,3 +8,4 @@ if [ -f run/pids ]; then
   done < run/pids
   rm -f run/pids
 fi
+rm -f run/node-*.pid
