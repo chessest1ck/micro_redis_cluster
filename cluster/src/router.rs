@@ -30,6 +30,20 @@ async fn fetch_ring(coordinator: &str) -> Result<Ring, String> {
     }
 }
 
+/// Fetch the coordinator's ring and adopt it iff its epoch is higher. Errors are ignored.
+async fn refresh_ring(shared: &SharedRing, coordinator: &str) {
+    if let Ok(ring) = fetch_ring(coordinator).await {
+        let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+        if ring.epoch > guard.epoch {
+            *guard = Arc::new(ring);
+        }
+    }
+}
+
+fn shared_epoch(shared: &SharedRing) -> u64 {
+    shared.read().unwrap_or_else(|p| p.into_inner()).epoch
+}
+
 pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) -> io::Result<()> {
     let initial = loop {
         match fetch_ring(&coordinator).await {
@@ -45,12 +59,7 @@ pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) 
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(refresh).await;
-                if let Ok(ring) = fetch_ring(&coordinator).await {
-                    let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
-                    if ring.epoch > guard.epoch {
-                        *guard = Arc::new(ring);
-                    }
-                }
+                refresh_ring(&shared, &coordinator).await;
             }
         });
     }
@@ -66,8 +75,9 @@ pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) 
         };
         let _ = socket.set_nodelay(true);
         let shared = shared.clone();
+        let coordinator = coordinator.clone();
         tokio::spawn(async move {
-            if let Err(e) = serve(socket, shared).await {
+            if let Err(e) = serve(socket, shared, coordinator).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe) {
                     eprintln!("connection error: {e}");
                 }
@@ -76,7 +86,7 @@ pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) 
     }
 }
 
-async fn serve(socket: TcpStream, shared: SharedRing) -> io::Result<()> {
+async fn serve(socket: TcpStream, shared: SharedRing, coordinator: String) -> io::Result<()> {
     let mut conn = Connection::new(socket);
     let local_db = Db::new();
     let mut nodes: HashMap<String, Client> = HashMap::new();
@@ -94,13 +104,18 @@ async fn serve(socket: TcpStream, shared: SharedRing) -> io::Result<()> {
         if request == Frame::Array(vec![]) {
             continue;
         }
-        let ring = shared.read().unwrap_or_else(|p| p.into_inner()).clone();
-        let reply = handle(request, &ring, &local_db, &mut nodes).await;
+        let reply = handle(request, &shared, &coordinator, &local_db, &mut nodes).await;
         conn.write_frame(&reply).await?;
     }
 }
 
-async fn handle(request: Frame, ring: &Ring, local_db: &Db, nodes: &mut HashMap<String, Client>) -> Frame {
+async fn handle(
+    request: Frame,
+    shared: &SharedRing,
+    coordinator: &str,
+    local_db: &Db,
+    nodes: &mut HashMap<String, Client>,
+) -> Frame {
     let args = args_of(&request);
     let cmd = match Command::parse(request) {
         Ok(cmd) => cmd,
@@ -112,12 +127,12 @@ async fn handle(request: Frame, ring: &Ring, local_db: &Db, nodes: &mut HashMap<
         Command::Ping(_) | Command::Select(_) => cmd.execute(local_db),
         Command::Get(_) | Command::Set(..) | Command::Push { .. } | Command::LRange { .. } | Command::LLen(_) => {
             let key = args[1].clone();
-            forward(ring, nodes, &key, args).await
+            forward(shared, coordinator, nodes, &key, &args).await
         }
         Command::Exists(keys) => {
             let mut total = 0;
             for key in keys {
-                let reply = forward(ring, nodes, &key, vec![Bytes::from_static(b"EXISTS"), key.clone()]).await;
+                let reply = forward(shared, coordinator, nodes, &key, &[Bytes::from_static(b"EXISTS"), key.clone()]).await;
                 match reply {
                     Frame::Integer(n) => total += n,
                     Frame::Error(e) => return Frame::Error(e),
@@ -129,38 +144,66 @@ async fn handle(request: Frame, ring: &Ring, local_db: &Db, nodes: &mut HashMap<
     }
 }
 
-/// Send `args` to the node owning `key` and return its reply.
-async fn forward(ring: &Ring, nodes: &mut HashMap<String, Client>, key: &[u8], args: Vec<Bytes>) -> Frame {
-    let Some(addr) = ring.owner(key) else {
-        return Frame::error("ERR cluster has no storage nodes");
-    };
-    let mut last_err = None;
-    for _attempt in 0..2 {
-        if !nodes.contains_key(addr) {
-            match Client::connect(addr).await {
+/// Send `args` to the node owning `key`, retrying through refusals and I/O
+/// errors until a real reply arrives (docs/MIGRATION.md §6).
+async fn forward(
+    shared: &SharedRing,
+    coordinator: &str,
+    nodes: &mut HashMap<String, Client>,
+    key: &[u8],
+    args: &[Bytes],
+) -> Frame {
+    let mut backoff = Duration::from_millis(1);
+    let max_backoff = Duration::from_millis(50);
+    macro_rules! pause {
+        () => {{
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(max_backoff);
+        }};
+    }
+    loop {
+        let ring = shared.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let attempt_epoch = ring.epoch;
+        let Some(owner) = ring.owner(key) else {
+            refresh_ring(shared, coordinator).await;
+            pause!();
+            continue;
+        };
+        if !nodes.contains_key(owner) {
+            match Client::connect(owner).await {
                 Ok(c) => {
-                    nodes.insert(addr.to_string(), c);
+                    nodes.insert(owner.to_string(), c);
                 }
-                Err(e) => {
-                    last_err = Some(e);
+                Err(_) => {
+                    nodes.remove(owner);
+                    refresh_ring(shared, coordinator).await;
+                    pause!();
                     continue;
                 }
             }
         }
-        let client = nodes.get_mut(addr).expect("just inserted");
+        let client = nodes.get_mut(owner).expect("just inserted");
         match client.command(args.iter().cloned()).await {
-            // TODO(migration): epoch check / refusal handling goes here
-            Ok(reply) => return reply,
-            Err(e) => {
-                // Don't resend: the node may already have applied the command,
-                // and replaying a non-idempotent write (RPUSH/LPUSH) would
-                // duplicate it. Only connect failures are retried.
-                nodes.remove(addr);
-                last_err = Some(e);
-                break;
+            Err(_) => {
+                nodes.remove(owner);
+                refresh_ring(shared, coordinator).await;
+                pause!();
             }
+            Ok(Frame::Error(e)) if e.starts_with("MOVED ") => {
+                if shared_epoch(shared) > attempt_epoch {
+                    continue;
+                }
+                refresh_ring(shared, coordinator).await;
+                if shared_epoch(shared) > attempt_epoch {
+                    continue;
+                }
+                pause!();
+            }
+            Ok(Frame::Error(e)) if e == "TRYAGAIN" => {
+                refresh_ring(shared, coordinator).await;
+                pause!();
+            }
+            Ok(reply) => return reply,
         }
     }
-    let e = last_err.expect("loop ran at least once");
-    Frame::error(format!("ERR node {addr} unreachable: {e}"))
 }
