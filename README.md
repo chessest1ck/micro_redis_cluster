@@ -170,7 +170,7 @@ keys are touched. We chose this over live copy with catch-up or per-key `ASK` re
 every moving key then has exactly one writable copy at any moment (at the old owner before the
 freeze, nowhere during the copy, at the new owner after the flip), which makes the correctness
 argument short. The price is a stall on moving keys for the length of the copy; we measured it at
-about 144 ms for 59 000 moving keys, with keys that aren't moving unaffected
+about 135 ms for 45 000 moving keys, while keys that aren't moving only see short pauses
 ([experiments](#experiments)).
 
 The coordinator runs a change in these steps, waiting for every reply before moving on:
@@ -179,7 +179,7 @@ The coordinator runs a change in these steps, waiting for every reply before mov
 |---|---|---|
 | 0 | Takes the change lock (later changes queue), validates, then runs the change in its own task so it finishes even if `cluster-ctl` is killed. | A |
 | 1 | `NODE.PREPARE R'` to every node in `R ∪ R'`. A node replies only after replies to writes it already applied have been flushed. | A until its PREPARE, then nobody |
-| 2 | `NODE.DUMP` every node in `R`; `NODE.IMPORT` each key into its `R'` owner (batches of 256). | nobody |
+| 2 | `NODE.DUMP` every node in `R` in chunks (about 1000 elements or 1 MiB); `NODE.IMPORT` each chunk into its `R'` owners. | nobody |
 | 3 | `NODE.COMMIT E+1` to the nodes that gain keys (add: the new node; remove: every remaining node). | B |
 | 4 | Publishes `R'` as its ring; routers can now learn it. | B |
 | 5 | `NODE.COMMIT E+1` to the nodes that lose keys; they delete what they gave away. | B |
@@ -200,7 +200,7 @@ given command.
    refuses `k` until its COMMIT, so nothing written at B can be overwritten by the import.
 4. B commits only after the import (step 3 after step 2), so it starts from a complete copy. After
    that, A never serves `k` again (`TRYAGAIN`, then `MOVED`), so all later writes go to B.
-5. Lists: the whole list is copied in order and replaced whole, and every push is either before the
+5. Lists: the list is copied in order (a long one in numbered parts; a repeated part is skipped), and every push is either before the
    freeze (so it's in the copy) or after the flip (applied at B on top of it). No push is applied
    twice: refusals mean "not applied", and so does a connection failure (next section).
 
@@ -208,10 +208,9 @@ given command.
 from its COMMIT (step 3). The coordinator does these in order, so the intervals don't overlap. Reads
 are refused during the freeze too.
 
-**Why keys that aren't moving are unaffected.** They have the same owner in `R` and `R'`, and that
-owner serves them in every state. The only cost is that DUMP and COMMIT each scan the node's key space
-under its lock; in the experiment that showed up as 0.6% of stable-key requests taking 1–6 ms during
-the change, with p99 unchanged.
+**Why keys that aren't moving keep being served.** They have the same owner in `R` and `R'`, and that
+owner serves them in every state. The cost is short pauses while DUMP and COMMIT work through a node's
+keys under its lock (measured [below](#experiments)).
 
 ## Ownership checks and stale routers
 
@@ -236,11 +235,12 @@ either owns the key right now or refuses without doing anything.
 
 - `MOVED` → fetch `CLUSTER.RING` (unless another client on the same router already got a newer one),
   adopt it if its epoch is higher, retry.
-- `TRYAGAIN` → wait (1 ms, doubling up to 50 ms), refresh the ring, retry.
+- `TRYAGAIN` → wait (1 ms, doubling up to 50 ms), refresh the ring if nobody else has, retry.
 - Empty ring → same as `TRYAGAIN`.
 - Connection failure (connect or after sending) → drop the connection, refresh, wait, retry against
   whoever owns the key now.
 
+A router asks the coordinator at most once per 20 ms however many clients are waiting.
 Refusals never reach a client, and there's no retry limit: every change finishes, after which the
 refusals stop. A router paused with `SIGSTOP` while holding `RPUSH k x` for A simply wakes up, sends
 it, gets `TRYAGAIN` or `MOVED`, catches up and delivers it to B exactly once. That's the case
@@ -252,6 +252,10 @@ flushed to the kernel before PREPARE returned (nodes count writes whose reply is
 PREPARE waits for that count to reach zero). Routers don't pipeline, so the node had no unread input
 and closed with FIN, which leaves the reply readable. So a connection that failed without a reply
 means the command was never applied.
+
+This relies on the assignment's failure model: no crashes, and a network that delivers messages. If a
+connection were reset after a push was applied but before its reply arrived, the resend would apply it
+twice (`c3_...` in `cluster/tests/edge_cases.rs` shows it).
 
 ## Experiments
 
@@ -277,20 +281,25 @@ everything:
 | add a 6th node | 15.2% | 16.7% | 83.4% |
 | remove 1 of 5 | 16.5% | 20.0% | 79.9% |
 
-**Latency during migration** (3 nodes + 1 added, 200 000 keys of which 59 433 move, 8 clients per key
-class over 2 routers). Each client only touches one class, so the classes are measured independently.
+**Latency during migration** (3 nodes + 1 added, 200 000 keys of which 45 072 move, 32 clients per key
+class over 2 routers, 8 000 requests/s per class).
 
-| phase | class | ops | p50 ms | p99 ms | max ms |
-|---|---|---:|---:|---:|---:|
-| before | moving | 273 355 | 0.14 | 0.27 | 3.31 |
-| before | stable | 273 595 | 0.14 | 0.27 | 3.27 |
-| during add-node (133 ms) | moving | 49 | 0.17 | 144.13 | 144.13 |
-| during add-node (133 ms) | stable | 8 061 | 0.10 | 0.22 | 6.25 |
-| after | moving | 159 606 | 0.14 | 0.27 | 1.80 |
-| after | stable | 166 454 | 0.14 | 0.26 | 2.92 |
+| phase | class | ops | errors | p50 ms | p99 ms | max ms |
+|-------|-------|----:|-------:|-------:|-------:|-------:|
+| baseline | moving | 40012 | 0 | 0.62 | 3.85 | 10.31 |
+| baseline | stable | 40012 | 0 | 0.62 | 3.81 | 10.65 |
+| during (135 ms) | moving | 1082 | 0 | 74.75 | 135.55 | 137.34 |
+| during (135 ms) | stable | 1082 | 0 | 0.34 | 13.55 | 16.77 |
+| after | moving | 24014 | 0 | 0.62 | 4.73 | 21.89 |
+| after | stable | 24014 | 0 | 0.62 | 3.78 | 10.18 |
 
-Moving keys stall for about the length of the change and then recover at once; stable keys keep
-their throughput and p99. No errors in any phase.
+Requests follow a fixed schedule, and a late one is timed from when it was *due*, so a stall counts
+against every request that waits behind it. Moving keys stall for about the length of the change, and
+no request failed. Keys that aren't moving stay fast at the median, but **they do get short pauses**,
+about 5-17 ms, at the start and end of the change (DUMP and COMMIT work through a node's keys under
+its lock). The pause grows with the data: with 2 million keys the stable p99 during the change was
+170-196 ms over three runs. Both classes also see occasional 10-45 ms spikes outside the change,
+because all processes share 8 busy cores.
 
 ![Latency](docs/experiments/latency.png)
 
@@ -305,8 +314,10 @@ their throughput and p99. No errors in any phase.
 | LRANGE_100 | 74 460/s | 66 138/s (89%) | 66 269/s (89%) |
 
 The extra hop roughly halves throughput for cheap commands (p50 0.12 → ~0.32 ms) and costs little
-for expensive ones. With everything on one 8-core machine, the router, nodes and benchmark compete
-for the same cores, so these numbers are a lower bound for the router.
+for expensive ones. The number of clients isn't the limit: from 10 to 200 clients the router stays at
+104 000-113 000 SET/s while p50 rises from 0.08 to 1.09 ms, and two routers together reach 106 000.
+The machine is about 97% busy in that run, mostly in system calls, so on separate machines the result
+could be better.
 
 ## Tests
 
@@ -321,6 +332,7 @@ cargo test
 | `cluster/tests/static_cluster.rs` | A static cluster: routing, every command, keys live only on their owner. |
 | `cluster/tests/ownership.rs` | The ownership table, PREPARE/COMMIT, idempotent and late messages. |
 | `cluster/tests/router_catchup.rs` | Stale routers catching up on `MOVED`, waiting through `TRYAGAIN`, empty rings, dead nodes. |
+| `cluster/tests/edge_cases.rs` | Repeated PREPARE, out-of-date messages, status during a remove, failed changes, shared ring fetches, very large moves. |
 | `cluster/tests/migration.rs` | DUMP/IMPORT, add and remove with data, **no lost or duplicated writes under concurrent load**, validation errors, queued changes, status during a change. |
 
 `mrc-check` passes with the default schedule (two routers, one paused across an add, then a remove),
