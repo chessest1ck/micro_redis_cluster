@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use micro_redis::cmd::Command;
@@ -14,7 +14,17 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ring::Ring;
 use crate::wire::{args_of, call};
 
-type SharedRing = Arc<RwLock<Arc<Ring>>>;
+/// The router's ring plus the finish time of the last coordinator fetch (guarded by an async
+/// lock, so concurrent refreshes are serialised and can be rate-limited).
+struct RingState {
+    ring: RwLock<Arc<Ring>>,
+    last_fetch: tokio::sync::Mutex<Option<Instant>>,
+}
+
+type SharedRing = Arc<RingState>;
+
+/// Minimum spacing between two coordinator fetches.
+const MIN_FETCH_GAP: Duration = Duration::from_millis(20);
 
 /// How long a single `CLUSTER.RING` fetch may take before it's abandoned and retried.
 ///
@@ -41,17 +51,28 @@ async fn fetch_ring(coordinator: &str) -> Result<Ring, String> {
 }
 
 /// Fetch the coordinator's ring and adopt it iff its epoch is higher. Errors are ignored.
-async fn refresh_ring(shared: &SharedRing, coordinator: &str) {
-    if let Ok(ring) = fetch_ring(coordinator).await {
-        let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+/// Skipped when the shared ring is already newer than `seen_epoch`, or when the previous fetch
+/// (successful or not) finished less than `MIN_FETCH_GAP` ago.
+async fn refresh_ring(shared: &SharedRing, coordinator: &str, seen_epoch: u64) {
+    let mut last = shared.last_fetch.lock().await;
+    if shared_epoch(shared) > seen_epoch {
+        return;
+    }
+    if last.map_or(false, |t| t.elapsed() < MIN_FETCH_GAP) {
+        return;
+    }
+    let fetched = fetch_ring(coordinator).await;
+    if let Ok(ring) = fetched {
+        let mut guard = shared.ring.write().unwrap_or_else(|p| p.into_inner());
         if ring.epoch > guard.epoch {
             *guard = Arc::new(ring);
         }
     }
+    *last = Some(Instant::now());
 }
 
 fn shared_epoch(shared: &SharedRing) -> u64 {
-    shared.read().unwrap_or_else(|p| p.into_inner()).epoch
+    shared.ring.read().unwrap_or_else(|p| p.into_inner()).epoch
 }
 
 pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) -> io::Result<()> {
@@ -61,7 +82,7 @@ pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) 
             Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
         }
     };
-    let shared: SharedRing = Arc::new(RwLock::new(Arc::new(initial)));
+    let shared: SharedRing = Arc::new(RingState { ring: RwLock::new(Arc::new(initial)), last_fetch: tokio::sync::Mutex::new(None) });
 
     {
         let shared = shared.clone();
@@ -69,7 +90,8 @@ pub async fn run(listener: TcpListener, coordinator: String, refresh: Duration) 
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(refresh).await;
-                refresh_ring(&shared, &coordinator).await;
+                let seen = shared_epoch(&shared);
+                refresh_ring(&shared, &coordinator, seen).await;
             }
         });
     }
@@ -172,10 +194,10 @@ async fn forward(
         }};
     }
     loop {
-        let ring = shared.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let ring = shared.ring.read().unwrap_or_else(|p| p.into_inner()).clone();
         let attempt_epoch = ring.epoch;
         let Some(owner) = ring.owner(key) else {
-            refresh_ring(shared, coordinator).await;
+            refresh_ring(shared, coordinator, attempt_epoch).await;
             pause!();
             continue;
         };
@@ -186,7 +208,7 @@ async fn forward(
                 }
                 Err(_) => {
                     nodes.remove(owner);
-                    refresh_ring(shared, coordinator).await;
+                    refresh_ring(shared, coordinator, attempt_epoch).await;
                     pause!();
                     continue;
                 }
@@ -196,22 +218,24 @@ async fn forward(
         match client.command(args.iter().cloned()).await {
             Err(_) => {
                 nodes.remove(owner);
-                refresh_ring(shared, coordinator).await;
+                refresh_ring(shared, coordinator, attempt_epoch).await;
                 pause!();
             }
             Ok(Frame::Error(e)) if e.starts_with("MOVED ") => {
                 if shared_epoch(shared) > attempt_epoch {
                     continue;
                 }
-                refresh_ring(shared, coordinator).await;
+                refresh_ring(shared, coordinator, attempt_epoch).await;
                 if shared_epoch(shared) > attempt_epoch {
                     continue;
                 }
                 pause!();
             }
             Ok(Frame::Error(e)) if e == "TRYAGAIN" => {
-                refresh_ring(shared, coordinator).await;
                 pause!();
+                if shared_epoch(shared) == attempt_epoch {
+                    refresh_ring(shared, coordinator, attempt_epoch).await;
+                }
             }
             Ok(reply) => return reply,
         }
