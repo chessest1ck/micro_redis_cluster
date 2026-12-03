@@ -135,6 +135,9 @@ fn entry_key(f: &Frame) -> Bytes {
 
 fn sorted_entries(f: Frame) -> Vec<Frame> {
     let Frame::Array(mut items) = f else { panic!("DUMP did not return an array: {f:?}") };
+    // [total, next_key, next_offset, entries...]; these small test sets always fit in one chunk.
+    let header: Vec<Frame> = items.drain(..3).collect();
+    assert_eq!(header[1], header[0], "dump not finished in one chunk");
     items.sort_by_key(entry_key);
     items
 }
@@ -149,13 +152,8 @@ fn flatten(entry: &Frame) -> Vec<String> {
             other => panic!("unexpected {other:?}"),
         })
         .collect();
-    if parts[1] == "l" {
-        let mut f = vec![parts[0].clone(), "l".to_string(), (parts.len() - 2).to_string()];
-        f.extend(parts[2..].iter().cloned());
-        f
-    } else {
-        parts
-    }
+    // Entries are already in IMPORT framing.
+    parts
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -198,6 +196,8 @@ async fn dump_and_import() {
                 expected.entry(owner).or_default().push(Frame::Array(vec![
                     Frame::bulk(k.clone()),
                     Frame::bulk("l"),
+                    Frame::bulk("0"),
+                    Frame::bulk("3"),
                     Frame::bulk(format!("x{i}")),
                     Frame::bulk(format!("y{i}")),
                     Frame::bulk(format!("z{i}")),
@@ -208,21 +208,22 @@ async fn dump_and_import() {
         assert!(moving_keys.len() > 10, "too few moving keys for a useful test");
 
         // DUMP without a pending change is an error.
-        assert!(err_text(&one(&a, &["NODE.DUMP"]).await).contains("dump without pending change"));
+        assert!(err_text(&one(&a, &["NODE.DUMP", "0", "0"]).await).contains("dump without pending change"));
+        assert!(err_text(&one(&a, &["NODE.DUMP"]).await).contains("wrong number of arguments"));
 
         for n in [&a, &b, &c] {
             assert_eq!(prepare(n, &r2).await, Frame::ok());
         }
         let mut all_entries = Vec::new();
         for src in [&a, &b] {
-            let got = sorted_entries(one(src, &["NODE.DUMP"]).await);
+            let got = sorted_entries(one(src, &["NODE.DUMP", "0", "0"]).await);
             let mut want = expected.remove(src).unwrap_or_default();
             want.sort_by_key(entry_key);
             assert_eq!(got, want, "dump of {src}");
             all_entries.extend(got);
         }
         // c owns nothing yet, so it has nothing to dump... but it has no keys either.
-        assert_eq!(sorted_entries(one(&c, &["NODE.DUMP"]).await).len(), 0);
+        assert_eq!(sorted_entries(one(&c, &["NODE.DUMP", "0", "0"]).await).len(), 0);
 
         let flat: Vec<String> = all_entries.iter().flat_map(flatten).collect();
         let import = |epoch: &str, body: &[String]| -> Vec<String> {
@@ -258,8 +259,9 @@ async fn dump_and_import() {
         for bad in [
             vec!["k".to_string(), "s".to_string()],
             vec!["k".to_string(), "q".to_string(), "v".to_string()],
-            vec!["k".to_string(), "l".to_string(), "3".to_string(), "a".to_string()],
-            vec!["k".to_string(), "l".to_string(), "x".to_string()],
+            vec!["k".to_string(), "l".to_string(), "0".to_string(), "3".to_string(), "a".to_string()],
+            vec!["k".to_string(), "l".to_string(), "0".to_string(), "x".to_string()],
+            vec!["k".to_string(), "l".to_string(), "0".to_string()],
         ] {
             let mut body = flat.clone();
             body.extend(bad);
@@ -538,4 +540,36 @@ async fn status_during_change() {
         assert_unchanged(&cl.coord, 2).await;
     })
     .await
+}
+
+/// A list arrives in parts; a delayed duplicate of an early part must not truncate or change it.
+#[tokio::test]
+async fn split_list_import_is_idempotent_for_delayed_duplicates() {
+    let n = start_node().await;
+    let r1 = Ring::new(1, 100, vec![n.clone()]);
+    let r2 = r1.with_node("127.0.0.1:1");
+    assert_eq!(setring(&n, &r1).await, Frame::ok());
+    assert_eq!(prepare(&n, &r2).await, Frame::ok());
+    let key = (0..10_000).map(|i| format!("l{i}")).find(|k| r2.owner(k.as_bytes()) == Some(n.as_str())).unwrap();
+    let part = |offset: &str, items: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = ["NODE.IMPORT", "2", key.as_str(), "l", offset].map(String::from).to_vec();
+        v.push(items.len().to_string());
+        v.extend(items.iter().map(|s| s.to_string()));
+        v
+    };
+    let send = |args: Vec<String>| {
+        let n = n.clone();
+        async move { one(&n, &args.iter().map(String::as_str).collect::<Vec<_>>()).await }
+    };
+    let want = bulks(&["a", "b", "c", "d"].map(String::from));
+    assert_eq!(send(part("0", &["a", "b"])).await, Frame::Integer(1));
+    assert_eq!(send(part("2", &["c", "d"])).await, Frame::Integer(1));
+    assert_eq!(one(&n, &["LRANGE", &key, "0", "-1"]).await, want);
+    // The first part again, after the second.
+    assert_eq!(send(part("0", &["a", "b"])).await, Frame::Integer(1));
+    assert_eq!(one(&n, &["LRANGE", &key, "0", "-1"]).await, want);
+    // A part that would leave a hole is refused and applies nothing.
+    let reply = send(part("9", &["z"])).await;
+    assert!(err_text(&reply).contains("import gap"), "{reply:?}");
+    assert_eq!(one(&n, &["LLEN", &key]).await, Frame::Integer(4));
 }

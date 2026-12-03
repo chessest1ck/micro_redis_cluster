@@ -11,7 +11,7 @@ use micro_redis::cmd::Command;
 use micro_redis::connection::Connection;
 use micro_redis::db::Value;
 use micro_redis::{Db, Frame};
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 
@@ -73,6 +73,10 @@ struct NodeState {
     ring: Option<Ring>,
     pending: Option<Ring>,
     inflight: Arc<InFlight>,
+    /// The tracker swapped out by the current PREPARE (so a repeated PREPARE can wait on it too).
+    draining: Option<Arc<InFlight>>,
+    /// Names of the keys that move away, built by the first NODE.DUMP of a change.
+    dump: Option<Arc<Vec<Bytes>>>,
 }
 
 #[derive(Clone)]
@@ -125,6 +129,8 @@ impl Node {
                 ring: None,
                 pending: None,
                 inflight: Arc::new(InFlight::new()),
+                draining: None,
+                dump: None,
             })),
             db,
         }
@@ -250,10 +256,23 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
                 Err(e) => return e,
             };
             let mut st = node.lock();
-            st.me = Some(me);
-            if st.pending.is_none() && st.ring.as_ref().map_or(true, |r| r.epoch < new.epoch) {
-                st.ring = Some(new);
+            if st.pending.is_some() {
+                return Frame::error("ERR setring while a change is pending");
             }
+            if let Some(cur) = &st.ring {
+                if cur.epoch > new.epoch {
+                    return Frame::error(format!("ERR stale ring: node is at epoch {}", cur.epoch));
+                }
+                if cur.epoch == new.epoch {
+                    return if *cur == new && st.me.as_deref() == Some(me.as_str()) {
+                        Frame::ok()
+                    } else {
+                        Frame::error(format!("ERR different ring for epoch {}", new.epoch))
+                    };
+                }
+            }
+            st.me = Some(me);
+            st.ring = Some(new);
             Frame::ok()
         }
         "node.prepare" => {
@@ -263,17 +282,38 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
             };
             let old = {
                 let mut st = node.lock();
-                st.me = Some(me);
-                if st.ring.as_ref().map_or(false, |r| r.epoch >= new.epoch)
-                    || st.pending.as_ref().map_or(false, |p| p.epoch == new.epoch)
-                {
-                    return Frame::ok();
+                let same_me = st.me.as_deref() == Some(me.as_str());
+                if let Some(cur) = &st.ring {
+                    if cur.epoch > new.epoch {
+                        return Frame::error(format!("ERR stale prepare: node is at epoch {}", cur.epoch));
+                    }
+                    if cur.epoch == new.epoch {
+                        return if *cur == new && same_me {
+                            Frame::ok()
+                        } else {
+                            Frame::error(format!("ERR different ring for epoch {}", new.epoch))
+                        };
+                    }
                 }
-                if st.pending.is_some() {
-                    return Frame::error("ERR prepare while another change is pending");
+                if let Some(p) = &st.pending {
+                    if p.epoch != new.epoch {
+                        return Frame::error("ERR prepare while another change is pending");
+                    }
+                    if *p != new || !same_me {
+                        return Frame::error(format!("ERR different ring for epoch {}", new.epoch));
+                    }
+                    match st.draining.clone() {
+                        Some(d) => d,
+                        None => return Frame::ok(),
+                    }
+                } else {
+                    st.me = Some(me);
+                    st.pending = Some(new);
+                    st.dump = None;
+                    let old = std::mem::replace(&mut st.inflight, Arc::new(InFlight::new()));
+                    st.draining = Some(old.clone());
+                    old
                 }
-                st.pending = Some(new);
-                std::mem::replace(&mut st.inflight, Arc::new(InFlight::new()))
             };
             drain(&old).await;
             Frame::ok()
@@ -283,49 +323,34 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
                 return Frame::error("ERR bad epoch");
             };
             let mut st = node.lock();
-            if st.ring.as_ref().map_or(false, |r| r.epoch >= epoch) {
-                return Frame::ok();
+            if let Some(cur) = st.ring.as_ref().map(|r| r.epoch) {
+                if cur == epoch {
+                    return Frame::ok();
+                }
+                if cur > epoch {
+                    return Frame::error(format!("ERR stale commit: node is at epoch {cur}"));
+                }
             }
             if st.pending.as_ref().map_or(false, |p| p.epoch == epoch) {
                 let pending = st.pending.take();
                 let me = st.me.clone();
-                let pending_opt = pending;
-                node.db.with_data(|m| m.retain(|k, _| owns(&pending_opt, &me, k)));
-                st.ring = pending_opt;
+                // Dumped keys are exactly the ones to delete; without a dump, scan for them.
+                match st.dump.take() {
+                    Some(names) => node.db.with_data(|m| {
+                        for k in names.iter() {
+                            m.remove(k);
+                        }
+                    }),
+                    None => node.db.with_data(|m| m.retain(|k, _| owns(&pending, &me, k))),
+                }
+                st.ring = pending;
+                st.draining = None;
+                st.dump = None;
                 return Frame::ok();
             }
             Frame::error(format!("ERR commit for epoch {epoch} without matching prepare"))
         }
-        "node.dump" if args.len() == 1 => {
-            let moving: Vec<(Bytes, Value)> = {
-                let st = node.lock();
-                let Some(pending) = &st.pending else {
-                    return Frame::error("ERR dump without pending change");
-                };
-                let me = &st.me;
-                let ring = &st.ring;
-                let pending = Some(pending.clone());
-                node.db.with_data(|m| {
-                    m.iter()
-                        .filter(|(k, _)| owns(ring, me, k) && !owns(&pending, me, k))
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect()
-                })
-            };
-            Frame::Array(
-                moving
-                    .into_iter()
-                    .map(|(k, v)| match v {
-                        Value::Str(s) => Frame::Array(vec![Frame::Bulk(k), Frame::bulk("s"), Frame::Bulk(s)]),
-                        Value::List(items) => {
-                            let mut e = vec![Frame::Bulk(k), Frame::bulk("l")];
-                            e.extend(items.into_iter().map(Frame::Bulk));
-                            Frame::Array(e)
-                        }
-                    })
-                    .collect(),
-            )
-        }
+        "node.dump" if args.len() == 3 => dump(node, args),
         "node.import" if args.len() >= 2 => import(node, args),
         "node.state" if args.len() == 1 => {
             let st = node.lock();
@@ -342,32 +367,143 @@ async fn internal(node: &Node, name: &str, args: &[Bytes]) -> Frame {
     }
 }
 
+const CHUNK_ELEMS: usize = 1000;
+const CHUNK_BYTES: usize = 1 << 20;
+
+/// Names of the keys that move away, built once per change. Only the cheap copy of the names
+/// happens under the lock; the ring lookups don't, so other keys aren't held up. That is safe
+/// because moving keys are frozen: none can appear or vanish before COMMIT.
+fn moving_names(node: &Node) -> Result<Arc<Vec<Bytes>>, Frame> {
+    let (all, me, ring, pending) = {
+        let st = node.lock();
+        if st.pending.is_none() {
+            return Err(Frame::error("ERR dump without pending change"));
+        }
+        if let Some(names) = &st.dump {
+            return Ok(names.clone());
+        }
+        let all: Vec<Bytes> = node.db.with_data(|m| m.keys().cloned().collect());
+        (all, st.me.clone(), st.ring.clone(), st.pending.clone())
+    };
+    let names: Vec<Bytes> =
+        all.into_iter().filter(|k| owns(&ring, &me, k) && !owns(&pending, &me, k)).collect();
+    let names = Arc::new(names);
+    let mut st = node.lock();
+    if st.pending != pending {
+        return Err(Frame::error("ERR change ended during dump"));
+    }
+    st.dump = Some(names.clone());
+    Ok(names)
+}
+
+/// `NODE.DUMP <key_index> <elem_offset>`: one chunk of the keys that move away.
+fn dump(node: &Node, args: &[Bytes]) -> Frame {
+    let parse = |b: &Bytes| String::from_utf8_lossy(b).parse::<usize>().ok();
+    let (Some(key_index), Some(elem_offset)) = (parse(&args[1]), parse(&args[2])) else {
+        return Frame::error("ERR bad dump cursor");
+    };
+    let names = match moving_names(node) {
+        Ok(names) => names,
+        Err(e) => return e,
+    };
+    let total = names.len();
+    let (mut ki, mut eo) = (key_index, elem_offset);
+    let mut entries: Vec<Frame> = Vec::new();
+    let (mut elems, mut bytes) = (0usize, 0usize);
+    let result: Result<(), String> = node.db.with_data(|m| {
+        while ki < total {
+            if elems > 0 && (elems >= CHUNK_ELEMS || bytes >= CHUNK_BYTES) {
+                break;
+            }
+            let k = &names[ki];
+            match m.get(k) {
+                None => return Err(format!("ERR dump key {} is missing", String::from_utf8_lossy(k))),
+                Some(Value::Str(s)) => {
+                    entries.push(Frame::Array(vec![Frame::Bulk(k.clone()), Frame::bulk("s"), Frame::Bulk(s.clone())]));
+                    elems += 1;
+                    bytes += k.len() + s.len();
+                    ki += 1;
+                    eo = 0;
+                }
+                Some(Value::List(l)) => {
+                    if eo >= l.len() {
+                        ki += 1;
+                        eo = 0;
+                        continue;
+                    }
+                    let start = eo;
+                    let mut items: Vec<Frame> = Vec::new();
+                    for item in l.range(start..) {
+                        if elems > 0 && (elems >= CHUNK_ELEMS || bytes >= CHUNK_BYTES) {
+                            break;
+                        }
+                        items.push(Frame::Bulk(item.clone()));
+                        elems += 1;
+                        bytes += item.len();
+                    }
+                    let end = start + items.len();
+                    let mut e = vec![
+                        Frame::Bulk(k.clone()),
+                        Frame::bulk("l"),
+                        Frame::bulk(start.to_string()),
+                        Frame::bulk(items.len().to_string()),
+                    ];
+                    e.extend(items);
+                    entries.push(Frame::Array(e));
+                    if end >= l.len() {
+                        ki += 1;
+                        eo = 0;
+                    } else {
+                        eo = end;
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        return Frame::error(e);
+    }
+    let (next_ki, next_eo) = if ki >= total { (total, 0) } else { (ki, eo) };
+    let mut out =
+        vec![Frame::bulk(total.to_string()), Frame::bulk(next_ki.to_string()), Frame::bulk(next_eo.to_string())];
+    out.extend(entries);
+    Frame::Array(out)
+}
+
 /// `NODE.IMPORT <epoch> <entries…>`; see docs/MIGRATION.md §4.
 fn import(node: &Node, args: &[Bytes]) -> Frame {
+    enum Entry {
+        Str(Bytes, Bytes),
+        Part(Bytes, usize, Vec<Bytes>),
+    }
     let bad = || Frame::error("ERR bad import framing");
     let Some(epoch) = String::from_utf8_lossy(&args[1]).parse::<u64>().ok() else {
         return Frame::error("ERR bad epoch");
     };
-    let mut entries: Vec<(Bytes, Value)> = Vec::new();
+    let num = |i: usize| args.get(i).and_then(|n| String::from_utf8_lossy(n).parse::<usize>().ok());
+    let mut entries: Vec<Entry> = Vec::new();
     let mut i = 2;
     while i < args.len() {
         let Some(tag) = args.get(i + 1) else { return bad() };
         match tag.as_ref() {
             b"s" => {
                 let Some(v) = args.get(i + 2) else { return bad() };
-                entries.push((args[i].clone(), Value::Str(v.clone())));
+                entries.push(Entry::Str(args[i].clone(), v.clone()));
                 i += 3;
             }
             b"l" => {
-                let Some(n) = args.get(i + 2).and_then(|n| String::from_utf8_lossy(n).parse::<usize>().ok()) else {
+                let (Some(offset), Some(n)) = (num(i + 2), num(i + 3)) else {
                     return bad();
                 };
-                let start = i + 3;
+                let start = i + 4;
                 let Some(end) = start.checked_add(n).filter(|e| *e <= args.len()) else {
                     return bad();
                 };
-                let list: VecDeque<Bytes> = args[start..end].iter().cloned().collect();
-                entries.push((args[i].clone(), Value::List(list)));
+                if offset.checked_add(n).is_none() {
+                    return bad();
+                }
+                entries.push(Entry::Part(args[i].clone(), offset, args[start..end].to_vec()));
                 i = end;
             }
             _ => return bad(),
@@ -377,16 +513,65 @@ fn import(node: &Node, args: &[Bytes]) -> Frame {
     if st.pending.as_ref().map(|p| p.epoch) != Some(epoch) {
         return Frame::error(format!("ERR import for epoch {epoch} without matching prepare"));
     }
-    if !entries.iter().all(|(k, _)| owns(&st.pending, &st.me, k)) {
+    let key_of = |e: &Entry| match e {
+        Entry::Str(k, _) | Entry::Part(k, _, _) => k.clone(),
+    };
+    if !entries.iter().all(|e| owns(&st.pending, &st.me, &key_of(e))) {
         return Frame::error("ERR import of key not owned under pending ring");
     }
     let count = entries.len() as i64;
-    node.db.with_data(|m| {
-        for (k, v) in entries {
-            m.insert(k, v);
+    let result: Result<(), Frame> = node.db.with_data(|m| {
+        // Check every gap first, simulating list lengths in order.
+        let mut sim: HashMap<Bytes, usize> = HashMap::new();
+        for e in &entries {
+            match e {
+                Entry::Str(k, _) => {
+                    sim.insert(k.clone(), 0);
+                }
+                Entry::Part(k, offset, items) => {
+                    let cur = *sim.entry(k.clone()).or_insert_with(|| match m.get(k) {
+                        Some(Value::List(l)) => l.len(),
+                        _ => 0,
+                    });
+                    let end = offset + items.len();
+                    if cur >= end {
+                        continue;
+                    }
+                    if cur != *offset {
+                        return Err(Frame::error("ERR import gap"));
+                    }
+                    sim.insert(k.clone(), end);
+                }
+            }
         }
+        for e in entries {
+            match e {
+                Entry::Str(k, v) => {
+                    m.insert(k, Value::Str(v));
+                }
+                Entry::Part(k, offset, items) => {
+                    let cur = match m.get(&k) {
+                        Some(Value::List(l)) => l.len(),
+                        _ => 0,
+                    };
+                    if cur >= offset + items.len() {
+                        continue;
+                    }
+                    match m.get_mut(&k) {
+                        Some(Value::List(l)) => l.extend(items),
+                        _ => {
+                            m.insert(k, Value::List(items.into_iter().collect()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     });
-    Frame::Integer(count)
+    match result {
+        Ok(()) => Frame::Integer(count),
+        Err(e) => e,
+    }
 }
 
 #[cfg(test)]

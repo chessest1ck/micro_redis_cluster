@@ -143,8 +143,8 @@ async fn idempotency() {
     assert_eq!(one(a, &["GET", &k]).await, Frame::bulk("v"));
     // COMMIT without prepare.
     assert!(is_error(&commit(a, 5).await, "ERR"));
-    // Older SETRING is ignored.
-    assert_eq!(setring(a, &r1).await, Frame::ok());
+    // Older SETRING is refused and changes nothing.
+    assert!(is_error(&setring(a, &r1).await, "ERR stale ring"));
     assert_eq!(state(a).await, vec![a.clone(), "2".into(), "0".into()]);
 }
 

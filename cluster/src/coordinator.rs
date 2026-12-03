@@ -14,8 +14,6 @@ use tokio::net::{TcpListener, TcpStream};
 use crate::ring::Ring;
 use crate::wire::{args_of, call, call_bytes};
 
-const IMPORT_BATCH: usize = 256;
-
 #[derive(Clone)]
 struct Shared {
     ring: Arc<Mutex<Ring>>,
@@ -31,6 +29,7 @@ pub struct Progress {
     pub node: String,
     pub from_epoch: u64,
     pub to_epoch: u64,
+    pub old_ring: Ring,
     pub new_ring: Ring,
     /// "prepare" | "copy" | "commit" | "failed: <msg>"
     pub phase: String,
@@ -53,11 +52,15 @@ pub async fn run(listener: TcpListener, ring: Ring) -> io::Result<()> {
             let mut args = vec!["NODE.SETRING".to_string(), addr.clone()];
             args.extend(initial.to_args());
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut reported = false;
             loop {
-                if let Ok(Frame::Simple(s)) = call(addr, &args).await {
-                    if s == "OK" {
-                        break;
+                match call(addr, &args).await {
+                    Ok(Frame::Simple(s)) if s == "OK" => break,
+                    Ok(Frame::Error(e)) if !reported => {
+                        reported = true;
+                        eprintln!("NODE.SETRING to {addr} refused: {e}");
                     }
+                    _ => {}
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -156,8 +159,11 @@ async fn handle(request: &Frame, shared: &Shared) -> Frame {
 }
 
 async fn status(shared: &Shared) -> String {
-    let ring = lock(&shared.ring).clone();
-    let progress = lock(&shared.progress).clone();
+    let (ring, progress) = {
+        let ring_guard = lock(&shared.ring);
+        let progress_guard = lock(&shared.progress);
+        (ring_guard.clone(), progress_guard.clone())
+    };
     let change = match &progress {
         None => "none".to_string(),
         Some(p) => {
@@ -176,16 +182,17 @@ async fn status(shared: &Shared) -> String {
         change,
         ring.nodes.len()
     );
-    let mut listed: Vec<(String, &str)> = ring.nodes.iter().map(|n| (n.clone(), "")).collect();
-    if let Some(p) = &progress {
-        for n in &p.new_ring.nodes {
-            if !ring.nodes.contains(n) {
-                listed.push((n.clone(), " (joining)"));
+    let mut listed: Vec<(String, &str)> = Vec::new();
+    match &progress {
+        None => listed.extend(ring.nodes.iter().map(|n| (n.clone(), ""))),
+        Some(p) => {
+            for n in &p.old_ring.nodes {
+                listed.push((n.clone(), if p.new_ring.nodes.contains(n) { "" } else { " (leaving)" }));
             }
-        }
-        for (n, tag) in listed.iter_mut() {
-            if !p.new_ring.nodes.contains(n) {
-                *tag = " (leaving)";
+            for n in &p.new_ring.nodes {
+                if !p.old_ring.nodes.contains(n) {
+                    listed.push((n.clone(), " (joining)"));
+                }
             }
         }
     }
@@ -263,8 +270,89 @@ async fn send_all_ok(
     Ok(())
 }
 
+/// One reply of `NODE.DUMP`: the cursor plus entries already in IMPORT framing.
+struct Chunk {
+    total: usize,
+    next_key: usize,
+    next_off: usize,
+    entries: Vec<Vec<Bytes>>,
+}
+
+fn parse_chunk(reply: &Frame) -> Result<Chunk, String> {
+    let Frame::Array(items) = reply else {
+        return Err(format!("replied {reply:?}"));
+    };
+    let num = |i: usize| match items.get(i) {
+        Some(Frame::Bulk(b)) => String::from_utf8_lossy(b).parse::<usize>().ok(),
+        _ => None,
+    };
+    let (Some(total), Some(next_key), Some(next_off)) = (num(0), num(1), num(2)) else {
+        return Err("malformed cursor".to_string());
+    };
+    if next_key > total {
+        return Err("cursor beyond the key count".to_string());
+    }
+    let mut entries = Vec::new();
+    for entry in &items[3..] {
+        let ok = args_of(entry).filter(|p| match p.get(1).map(|t| t.as_ref()) {
+            Some(b"s") => p.len() == 3,
+            Some(b"l") => {
+                p.len() >= 4
+                    && String::from_utf8_lossy(&p[2]).parse::<usize>().is_ok()
+                    && String::from_utf8_lossy(&p[3]).parse::<usize>().ok() == Some(p.len() - 4)
+            }
+            _ => false,
+        });
+        let Some(parts) = ok else {
+            return Err("malformed entry".to_string());
+        };
+        entries.push(parts);
+    }
+    Ok(Chunk { total, next_key, next_off, entries })
+}
+
+/// IMPORT one chunk: one `NODE.IMPORT` per destination node.
+async fn import_chunk(
+    shared: &Shared,
+    clients: &mut HashMap<String, Client>,
+    r2: &Ring,
+    chunk: &Chunk,
+) -> Result<(), String> {
+    let mut by_dest: HashMap<String, (Vec<Bytes>, usize, u64)> = HashMap::new();
+    for parts in &chunk.entries {
+        let Some(dest) = r2.owner(&parts[0]) else {
+            return Err(fail(shared, "new ring has no owner".to_string()));
+        };
+        let e = by_dest.entry(dest.to_string()).or_default();
+        e.0.extend(parts.iter().cloned());
+        e.1 += 1;
+        if parts[1].as_ref() == b"s" || parts[2].as_ref() == b"0" {
+            e.2 += 1;
+        }
+    }
+    let mut dests: Vec<String> = by_dest.keys().cloned().collect();
+    dests.sort();
+    for dest in dests {
+        let (body, count, new_keys) = by_dest.remove(&dest).expect("listed");
+        let mut args = vec![Bytes::from("NODE.IMPORT"), Bytes::from(r2.epoch.to_string())];
+        args.extend(body);
+        let reply = send(clients, &dest, args).await;
+        if reply != Frame::Integer(count as i64) {
+            return Err(fail(shared, format!("NODE.IMPORT to {dest} replied {reply:?}")));
+        }
+        if let Some(p) = lock(&shared.progress).as_mut() {
+            p.keys_copied += new_keys;
+        }
+    }
+    Ok(())
+}
+
 /// One membership change, exactly docs/MIGRATION.md §5.
 async fn run_change(shared: Shared, kind: &'static str, addr: String) -> Result<(), String> {
+    // change_lock is held, so any recorded progress belongs to a change that failed.
+    if let Some(p) = lock(&shared.progress).as_ref() {
+        return Err(format!("ERR an earlier change failed ({}); restart the cluster", p.phase));
+    }
     let r = lock(&shared.ring).clone();
 
     // Validate before touching any node.
@@ -273,11 +361,21 @@ async fn run_change(shared: Shared, kind: &'static str, addr: String) -> Result<
             return Err(format!("ERR node {addr} is already a member"));
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        let size = loop {
+        let (size, seen_epoch, pending_epoch) = loop {
             if let Ok(Ok(Frame::Integer(n))) =
                 tokio::time::timeout(Duration::from_secs(2), call(&addr, &["NODE.DBSIZE"])).await
             {
-                break n;
+                if let Ok(Ok(Frame::Array(items))) =
+                    tokio::time::timeout(Duration::from_secs(2), call(&addr, &["NODE.STATE"])).await
+                {
+                    let num = |i: usize| match items.get(i) {
+                        Some(Frame::Bulk(b)) => String::from_utf8_lossy(b).parse::<u64>().ok(),
+                        _ => None,
+                    };
+                    if let (Some(e), Some(p)) = (num(1), num(2)) {
+                        break (n, e, p);
+                    }
+                }
             }
             if Instant::now() >= deadline {
                 return Err(format!("ERR cannot reach {addr}"));
@@ -286,6 +384,15 @@ async fn run_change(shared: Shared, kind: &'static str, addr: String) -> Result<
         };
         if size != 0 {
             return Err(format!("ERR node {addr} is not empty"));
+        }
+        if seen_epoch > r.epoch {
+            return Err(format!(
+                "ERR node {addr} has already seen epoch {seen_epoch}, newer than this cluster's {}; start a fresh node",
+                r.epoch
+            ));
+        }
+        if pending_epoch != 0 {
+            return Err(format!("ERR node {addr} is in the middle of another change"));
         }
     } else {
         if !r.nodes.contains(&addr) {
@@ -302,6 +409,7 @@ async fn run_change(shared: Shared, kind: &'static str, addr: String) -> Result<
         node: addr.clone(),
         from_epoch: r.epoch,
         to_epoch: r2.epoch,
+        old_ring: r.clone(),
         new_ring: r2.clone(),
         phase: "prepare".to_string(),
         keys_total: 0,
@@ -329,51 +437,32 @@ async fn run_change(shared: Shared, kind: &'static str, addr: String) -> Result<
         send_all_ok(&shared, &mut clients, std::slice::from_ref(n), bulks(&args)).await?;
     }
 
-    // Step 2: DUMP the old owners, IMPORT into the new ones.
+    // Step 2: DUMP the old owners chunk by chunk, IMPORT into the new ones.
     set_phase(&shared, "copy");
-    let mut by_dest: HashMap<String, Vec<Vec<Bytes>>> = HashMap::new();
+    let mut first: Vec<(String, Chunk)> = Vec::new();
     let mut total = 0u64;
     for n in &r.nodes {
-        let reply = send(&mut clients, n, bulks(&["NODE.DUMP"])).await;
-        let Frame::Array(entries) = reply else {
-            return Err(fail(&shared, format!("NODE.DUMP on {n} replied {reply:?}")));
-        };
-        for entry in entries {
-            let Some(parts) = args_of(&entry).filter(|p| p.len() >= 3) else {
-                return Err(fail(&shared, format!("NODE.DUMP on {n} returned a malformed entry")));
-            };
-            let Some(dest) = r2.owner(&parts[0]) else {
-                return Err(fail(&shared, "new ring has no owner".to_string()));
-            };
-            let flat = if parts[1].as_ref() == b"l" {
-                let mut f = vec![parts[0].clone(), parts[1].clone(), Bytes::from((parts.len() - 2).to_string())];
-                f.extend(parts[2..].iter().cloned());
-                f
-            } else {
-                parts
-            };
-            by_dest.entry(dest.to_string()).or_default().push(flat);
-            total += 1;
-        }
+        let reply = send(&mut clients, n, bulks(&["NODE.DUMP", "0", "0"])).await;
+        let chunk = parse_chunk(&reply).map_err(|e| fail(&shared, format!("NODE.DUMP on {n}: {e}")))?;
+        total += chunk.total as u64;
+        first.push((n.clone(), chunk));
     }
     if let Some(p) = lock(&shared.progress).as_mut() {
         p.keys_total = total;
     }
-    let mut dests: Vec<&String> = by_dest.keys().collect();
-    dests.sort();
-    for dest in dests {
-        for batch in by_dest[dest].chunks(IMPORT_BATCH) {
-            let mut args = vec![Bytes::from("NODE.IMPORT"), Bytes::from(r2.epoch.to_string())];
-            for e in batch {
-                args.extend(e.iter().cloned());
+    for (n, mut chunk) in first {
+        loop {
+            import_chunk(&shared, &mut clients, &r2, &chunk).await?;
+            if chunk.next_key >= chunk.total {
+                break;
             }
-            let reply = send(&mut clients, dest, args).await;
-            if reply != Frame::Integer(batch.len() as i64) {
-                return Err(fail(&shared, format!("NODE.IMPORT to {dest} replied {reply:?}")));
+            let (ki, eo) = (chunk.next_key, chunk.next_off);
+            let reply = send(&mut clients, &n, bulks(&["NODE.DUMP", &ki.to_string(), &eo.to_string()])).await;
+            let next = parse_chunk(&reply).map_err(|e| fail(&shared, format!("NODE.DUMP on {n}: {e}")))?;
+            if (next.next_key, next.next_off) <= (ki, eo) {
+                return Err(fail(&shared, format!("NODE.DUMP on {n} did not advance past {ki}/{eo}")));
             }
-            if let Some(p) = lock(&shared.progress).as_mut() {
-                p.keys_copied += batch.len() as u64;
-            }
+            chunk = next;
         }
     }
 
