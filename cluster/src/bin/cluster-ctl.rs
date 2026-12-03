@@ -1,8 +1,10 @@
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use cluster::wire::{call, frame_to_string};
-use micro_redis::Frame;
+use bytes::Bytes;
+use cluster::wire::frame_to_string;
+use micro_redis::{Client, Frame};
 
 /// Control a running cluster through its coordinator.
 #[derive(Parser)]
@@ -28,7 +30,31 @@ async fn main() -> ExitCode {
         Cmd::AddNode { addr } => vec!["CLUSTER.ADDNODE", addr],
         Cmd::RemoveNode { addr } => vec!["CLUSTER.REMOVENODE", addr],
     };
-    match call(&args.coordinator, &request).await {
+    // Check that a coordinator is really there before sending the real command: another
+    // service (for example macOS AirPlay on port 7000) may accept the connection and never answer.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut client = loop {
+        let attempt = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut c = Client::connect(args.coordinator.as_str()).await.map_err(|e| e.to_string())?;
+            match c.command([Bytes::from_static(b"PING")]).await {
+                Ok(Frame::Simple(s)) if s == "PONG" => Ok(c),
+                Ok(other) => Err(format!("unexpected reply to PING: {}", frame_to_string(&other))),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+        .await;
+        let problem = match attempt {
+            Ok(Ok(c)) => break c,
+            Ok(Err(e)) => e,
+            Err(_) => "no reply to PING; is something else listening there?".to_string(),
+        };
+        if Instant::now() + Duration::from_millis(200) >= deadline {
+            eprintln!("cannot reach coordinator {}: {problem}", args.coordinator);
+            return ExitCode::from(2);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    match client.command(request.iter().map(|a| Bytes::copy_from_slice(a.as_bytes()))).await {
         Ok(Frame::Error(e)) => {
             eprintln!("(error) {e}");
             ExitCode::from(1)
