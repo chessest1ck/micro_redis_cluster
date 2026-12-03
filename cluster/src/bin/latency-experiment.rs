@@ -1,9 +1,15 @@
 //! Latency during a node add: drives SET/GET through routers for keys that will move and keys that won't.
+//!
+//! The load is open loop. Every client has a fixed schedule: request `n` is due at
+//! `t0 + stagger + n * interval`, whatever happened to the earlier requests, so a stall shows up
+//! as queueing delay instead of silently lowering the offered rate (no coordinated omission).
+//! A client that is idle before the due time sleeps until it and measures from the actual send;
+//! a client that is already late sends at once and measures from the due time.
 
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,8 +33,12 @@ struct Args {
     preload: usize,
     /// Clients per key class. Each client only touches one class, so a client stalled on a
     /// moving key can't hold back stable-key requests (the classes are measured independently).
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 32)]
     clients: usize,
+    /// Interval between two requests of one client (its schedule is fixed). The offered rate per
+    /// class is `clients * 1000 / interval_ms` requests per second.
+    #[arg(long, default_value_t = 4)]
+    interval_ms: u64,
     /// Keys per class in the working set.
     #[arg(long, default_value_t = 2000)]
     working_set: usize,
@@ -60,7 +70,10 @@ impl Class {
 }
 
 struct Sample {
+    /// Due time, microseconds since t0.
     start_us: u64,
+    /// Completion time, microseconds since t0.
+    end_us: u64,
     class: Class,
     set: bool,
     latency_us: u64,
@@ -93,7 +106,7 @@ async fn fetch_ring(coordinator: &str) -> Result<Ring, String> {
 async fn preload(args: &Args) -> Result<(), String> {
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut handles = Vec::new();
-    for c in 0..args.clients.max(1) {
+    for c in 0..args.clients.max(1).min(8) {
         let router = args.routers[c % args.routers.len()].clone();
         let next = next.clone();
         let total = args.preload;
@@ -120,29 +133,49 @@ async fn preload(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// One open-loop client. Runs every request due up to `stop_at_us` (microseconds since `t0`,
+/// `u64::MAX` while running), including the backlog still owed when the stop is announced.
+#[allow(clippy::too_many_arguments)]
 async fn worker(
     router: String,
     class: Class,
     keys: Arc<[Vec<String>; 2]>,
-    stop: Arc<AtomicBool>,
+    stop_at_us: Arc<AtomicU64>,
     t0: Instant,
     seed: u64,
+    stagger_us: u64,
+    interval_us: u64,
 ) -> Vec<Sample> {
     let mut samples = Vec::new();
     let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    let mut client = match Client::connect(router.as_str()).await {
-        Ok(c) => Some(c),
-        Err(_) => None,
-    };
+    let mut client = Client::connect(router.as_str()).await.ok();
     let mut counter: u64 = 0;
     let mut n: u64 = 0;
-    while !stop.load(Ordering::Relaxed) {
+    loop {
+        let due_us = stagger_us + n * interval_us;
+        if due_us > stop_at_us.load(Ordering::Relaxed) {
+            break;
+        }
+        let due = t0 + Duration::from_micros(due_us);
+        let idle = Instant::now() < due;
+        if idle {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(due)).await;
+            // The stop may have been announced while sleeping.
+            if due_us > stop_at_us.load(Ordering::Relaxed) {
+                break;
+            }
+        }
         let set = n % 2 == 0;
         n += 1;
         let set_keys = &keys[class as usize];
         let key = &set_keys[(xorshift(&mut rng) % set_keys.len() as u64) as usize];
-        let start = Instant::now();
-        let start_us = start.duration_since(t0).as_micros() as u64;
+        // Idle (on time): the timer's overshoot is not queueing, measure from the real send.
+        // Late: the request has been waiting since it was due.
+        let sent = Instant::now();
+        let origin = if idle { sent } else { due };
+        if client.is_none() {
+            client = Client::connect(router.as_str()).await.ok();
+        }
         let ok = match client.as_mut() {
             None => false,
             Some(c) => {
@@ -163,13 +196,12 @@ async fn worker(
                 }
             }
         };
-        let latency_us = start.elapsed().as_micros() as u64;
-        samples.push(Sample { start_us, class, set, latency_us, ok });
+        let done = Instant::now();
+        let latency_us = done.duration_since(origin).as_micros() as u64;
+        let end_us = done.duration_since(t0).as_micros() as u64;
+        samples.push(Sample { start_us: due_us, end_us, class, set, latency_us, ok });
         if client.is_none() {
-            client = Client::connect(router.as_str()).await.ok();
-            if client.is_none() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
     samples
@@ -213,14 +245,25 @@ async fn run(args: Args) -> Result<bool, String> {
     }
     let keys = Arc::new([moving, stable]);
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop_at_us = Arc::new(AtomicU64::new(u64::MAX));
     let t0 = Instant::now();
+    let interval_us = args.interval_ms.max(1) * 1000;
     let mut handles = Vec::new();
     let per_class = args.clients.max(1);
     for c in 0..2 * per_class {
         let class = if c % 2 == 0 { Class::Moving } else { Class::Stable };
         let router = args.routers[(c / 2) % args.routers.len()].clone();
-        handles.push(tokio::spawn(worker(router, class, keys.clone(), stop.clone(), t0, c as u64 + 1)));
+        let stagger_us = interval_us * (c / 2) as u64 / per_class as u64;
+        handles.push(tokio::spawn(worker(
+            router,
+            class,
+            keys.clone(),
+            stop_at_us.clone(),
+            t0,
+            c as u64 + 1,
+            stagger_us,
+            interval_us,
+        )));
     }
 
     eprintln!("baseline {}s...", args.baseline_secs);
@@ -234,7 +277,8 @@ async fn run(args: Args) -> Result<bool, String> {
         eprintln!("CLUSTER.ADDNODE did not reply OK: {add_reply:?}");
     }
     tokio::time::sleep(Duration::from_secs(args.after_secs)).await;
-    stop.store(true, Ordering::Relaxed);
+    let window_end = t0.elapsed().as_micros() as u64;
+    stop_at_us.store(window_end, Ordering::Relaxed);
     let mut samples = Vec::new();
     for h in handles {
         samples.extend(h.await.map_err(|e| e.to_string())?);
@@ -266,6 +310,22 @@ async fn run(args: Args) -> Result<bool, String> {
         ring.vnodes,
         (add_end - add_start) / 1000
     );
+    let offered = per_class as f64 * 1_000_000.0 / interval_us as f64;
+    for class in [Class::Moving, Class::Stable] {
+        let all = samples.iter().filter(|s| s.class == class).count();
+        let in_window = samples.iter().filter(|s| s.class == class && s.end_us <= window_end).count();
+        println!(
+            "{}: {} clients, one request every {} ms each, offered rate {:.0} req/s; completed within the window: {}/{} ({:.2}%)",
+            class.name(),
+            per_class,
+            args.interval_ms.max(1),
+            offered,
+            in_window,
+            all,
+            if all == 0 { 100.0 } else { in_window as f64 * 100.0 / all as f64 }
+        );
+    }
+    println!();
     println!("| phase | class | ops | errors | p50 ms | p99 ms | max ms |");
     println!("|-------|-------|----:|-------:|-------:|-------:|-------:|");
     for ((p, class), (h, count, errors)) in &table {
