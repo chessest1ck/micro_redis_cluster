@@ -408,5 +408,4 @@ cluster/src/coordinator.rs  ring authority, membership changes, status
 cluster/src/bin/       node, router, coordinator, cluster-ctl, ring-experiment, latency-experiment
 cluster/tests/         integration tests
 scripts/               cluster start/stop, mrc-check hooks, experiments
-docs/                  design (MIGRATION.md) and experiment results (EXPERIMENTS.md, experiments/)
 ```
